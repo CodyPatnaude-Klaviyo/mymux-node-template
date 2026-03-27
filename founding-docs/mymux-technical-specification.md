@@ -9,233 +9,308 @@ This document contains every implementation detail required to build mymux from 
 ### 1.1 Process Model
 
 ```
-mymux.app (single macOS process)
+mymux server (Node.js process)
   |
-  +-- SwiftTerm LocalProcessTerminalView (one per terminal)
+  +-- Express HTTP server (serves web UI + REST API)
+  |
+  +-- WebSocket server (ws) — one connection per active terminal in the browser
   |     |
-  |     +-- PTY pair (managed internally by SwiftTerm)
+  |     +-- node-pty instance (attached to tmux session PTY)
   |           |
-  |           +-- /bin/zsh -l -c "cd <repo> && claude <flags>"
+  |           +-- tmux session: "mymux-<worktree-name>"
   |                 |
-  |                 +-- mymux-mcp-server.mjs (Node.js, spawned by claude as MCP subprocess)
+  |                 +-- claude <flags>  (or user shell for shell panels)
   |                       |
-  |                       +-- UDS connection --> /tmp/mymux-ipc.sock
+  |                       +-- mymux-mcp-server.mjs (Node.js, spawned by claude as MCP subprocess)
+  |                             |
+  |                             +-- UDS connection --> /tmp/mymux-ipc.sock
   |
-  +-- IPCListener (POSIX socket server on /tmp/mymux-ipc.sock)
+  +-- IPCServer (Node.js net.createServer on /tmp/mymux-ipc.sock)
   |     |
-  |     +-- DispatchSource.makeReadSource (accept new clients)
-  |     +-- Per-client DispatchSourceRead (read NDJSON messages)
+  |     +-- Per-client NDJSON stream (MCP server connections)
   |
-  +-- SessionManager (owns active TerminalContainerView instances)
-  +-- SQLiteStore (GRDB DatabasePool at ~/.mymux/mymux.db)
-  +-- GitStatusChecker (utility-priority dispatch queue, polls every 10s)
-  +-- NotificationManager (UNUserNotificationCenter + dock badge)
+  +-- SessionManager (tracks active terminals, tmux sessions, node-pty instances)
+  +-- SQLiteStore (better-sqlite3 at ~/.mymux/mymux.db)
+  +-- GitStatusChecker (setInterval, polls every 10s)
+  +-- NotificationBroadcaster (pushes events to browser via WebSocket)
 ```
 
-### 1.2 Data Flow: Claude --> App
+### 1.2 Data Flow: Claude --> App --> Browser
 
 ```
 Claude Code
-  --> stdio --> MCP Server (Node.js)
-    --> UDS (NDJSON) --> IPCListener
+  --> stdio --> MCP Server (Node.js subprocess)
+    --> UDS (NDJSON) --> IPCServer
       --> IPCMessageHandler
         --> SQLiteStore (persist activity log, title changes)
-        --> NotificationManager (notify_user)
+        --> NotificationBroadcaster --> WebSocket --> Browser
         --> SessionManager (working directory updates)
 ```
 
-### 1.3 Data Flow: App --> Claude
+### 1.3 Data Flow: Browser --> App --> tmux
 
-The app does not send commands to Claude. Communication is one-directional from Claude's MCP tools to the app, except for `request_user_input` which returns a response through the same IPC socket.
+```
+Browser (xterm.js keypress)
+  --> WebSocket --> mymux server
+    --> node-pty.write() --> tmux PTY
+      --> claude (stdin)
+```
 
-### 1.4 Component List
+### 1.4 Data Flow: tmux --> App --> Browser
+
+```
+tmux PTY output
+  --> node-pty 'data' event --> mymux server
+    --> PTYOutputMonitor (status detection, ring buffer)
+    --> WebSocket --> Browser (xterm.js renders)
+```
+
+### 1.5 Component List
 
 | Component | Role |
 |-----------|------|
-| `main.swift` | Entry point, creates NSApp, sets activation policy |
-| `AppDelegate` | Lifecycle, wires IPC/SessionManager/WindowManager |
-| `WindowManager` | Creates NSWindow, owns MainSplitViewController |
-| `MainSplitViewController` | NSSplitViewController with sidebar + terminal area |
-| `SidebarViewController` | NSOutlineView with tracks and terminals |
-| `TerminalAreaViewController` | Hosts focused terminal, activity panel, shell panel |
-| `TerminalContainerView` | NSView wrapping WorkshopTerminalView + PTYOutputMonitor |
-| `WorkshopTerminalView` | LocalProcessTerminalView subclass for output interception |
-| `ShellTerminalPanelView` | Tabbed shell terminals at bottom of terminal area |
-| `ActivityPanelView` | Right-side panel showing activity log entries |
-| `StatusDotView` | Custom NSView drawing colored status indicators |
-| `NewTrackSheet` | Modal sheet for creating a new work track |
-| `SessionManager` | Spawns/restarts/removes terminal sessions |
-| `SQLiteStore` | GRDB DatabasePool, migrations, CRUD operations |
-| `PTYOutputMonitor` | Ring buffer, timer, ANSI stripping, state machine |
-| `IPCListener` | POSIX Unix domain socket server |
-| `IPCMessageHandler` | Routes IPC messages to appropriate handlers |
-| `ClaudeCommandBuilder` | Builds claude CLI command + environment variables |
-| `MCPConfigGenerator` | Writes per-terminal MCP config JSON files |
-| `GitStatusChecker` | Polls git status for terminals with known working dirs |
-| `NotificationManager` | UNUserNotificationCenter + dock badge management |
-| `RingBuffer` | Fixed-capacity circular byte buffer |
-| `ANSIStripper` | Regex-based ANSI escape sequence removal |
-| `FuzzyMatcher` | Levenshtein distance + substring matching |
-| `StringExtensions` | `toKebabCase()` on String |
+| `server/index.ts` | Entry point, creates Express app, WebSocket server, wires everything |
+| `server/http-routes.ts` | REST API routes for tracks, terminals, CRUD operations |
+| `server/websocket-handler.ts` | Handles WebSocket connections, relays PTY I/O to browser |
+| `server/session-manager.ts` | Spawns/restarts/removes tmux sessions, manages node-pty instances |
+| `server/sqlite-store.ts` | better-sqlite3 wrapper, migrations, CRUD operations |
+| `server/pty-output-monitor.ts` | Ring buffer, timer, ANSI stripping, state machine |
+| `server/ipc-server.ts` | Unix domain socket server for MCP communication |
+| `server/ipc-message-handler.ts` | Routes IPC messages to appropriate handlers |
+| `server/claude-command-builder.ts` | Builds tmux + claude CLI commands + environment variables |
+| `server/mcp-config-generator.ts` | Writes per-terminal MCP config JSON files |
+| `server/git-status-checker.ts` | Polls git status for terminals with known working dirs |
+| `server/notification-broadcaster.ts` | Pushes status changes and notifications to browser via WebSocket |
+| `server/tmux-manager.ts` | Wrapper around tmux CLI commands (create, attach, list, kill sessions) |
+| `server/ring-buffer.ts` | Fixed-capacity circular byte buffer |
+| `server/ansi-stripper.ts` | Regex-based ANSI escape sequence removal |
+| `server/string-utils.ts` | `toKebabCase()` and shell escaping utilities |
+| `client/index.html` | Main HTML page, loads JS and CSS |
+| `client/app.ts` | Main client app, manages xterm.js instances and WebSocket connections |
+| `client/sidebar.ts` | Sidebar tree view component |
+| `client/terminal-area.ts` | Terminal container, shell panel, activity panel |
+| `client/status-dot.ts` | CSS/JS status indicator component |
+| `client/new-track-modal.ts` | Modal form for creating a new work track |
+| `client/user-input-modal.ts` | Modal dialog for `request_user_input` responses |
 
 ---
 
 ## 2. Terminal Rendering Layer
 
-### 2.1 SwiftTerm Integration
+### 2.1 xterm.js Integration (Client Side)
 
-SwiftTerm is added via SPM: `https://github.com/migueldeicaza/SwiftTerm` (from: "1.11.0").
+xterm.js is loaded in the browser. Install via npm and bundle with esbuild:
 
-Two key classes:
-- `TerminalView` -- bare NSView requiring manual PTY wiring
-- `LocalProcessTerminalView` -- subclass that manages PTY creation, process spawning, and I/O bridging automatically
-
-**We use `LocalProcessTerminalView` exclusively.**
-
-### 2.2 Delegate Architecture
-
-**CRITICAL**: `LocalProcessTerminalView` already conforms to `TerminalViewDelegate` internally. Do NOT also conform your container to `TerminalViewDelegate`. Doing so creates duplicate conformance and undefined behavior.
-
-Instead, use two mechanisms:
-
-1. **`LocalProcessTerminalViewDelegate`** -- set via `.processDelegate` property. Provides process lifecycle callbacks:
-
-```swift
-// CRITICAL: Note the exact parameter types -- they are NOT uniform
-func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int)
-func setTerminalTitle(source: LocalProcessTerminalView, title: String)
-func processTerminated(source: TerminalView, exitCode: Int32?)  // NOTE: TerminalView, not LocalProcessTerminalView
-func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?)  // NOTE: TerminalView, not LocalProcessTerminalView
+```bash
+npm install xterm @xterm/addon-fit @xterm/addon-web-links
 ```
 
-2. **Subclass `LocalProcessTerminalView`** to override `dataReceived(slice:)` for output monitoring:
+Create a terminal instance:
 
-```swift
-final class MymuxTerminalView: LocalProcessTerminalView {
-    var outputMonitor: PTYOutputMonitor?
+```typescript
+import { Terminal } from 'xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import { WebLinksAddon } from '@xterm/addon-web-links';
 
-    override func dataReceived(slice: ArraySlice<UInt8>) {
-        super.dataReceived(slice: slice)  // MUST call super first
-        outputMonitor?.dataReceived(slice)
+const terminal = new Terminal({
+  cursorBlink: true,
+  fontSize: 13,
+  fontFamily: "'SF Mono', 'Menlo', 'Monaco', 'Courier New', monospace",
+  theme: {
+    background: '#1e1e1e',
+    foreground: '#d4d4d4',
+  },
+  scrollback: 10000,
+});
+
+const fitAddon = new FitAddon();
+terminal.loadAddon(fitAddon);
+terminal.loadAddon(new WebLinksAddon());
+
+terminal.open(containerElement);
+fitAddon.fit();
+```
+
+**CRITICAL**: Call `fitAddon.fit()` after the container element is visible and has dimensions. Calling it on a hidden or zero-size element produces cols=0 rows=0, which breaks tmux.
+
+### 2.2 WebSocket Connection (Client Side)
+
+Each terminal connects to the server via WebSocket:
+
+```typescript
+const ws = new WebSocket(`ws://${location.host}/terminals/${terminalId}`);
+
+// Server --> Browser: terminal output
+ws.onmessage = (event) => {
+  terminal.write(event.data);
+};
+
+// Browser --> Server: user input
+terminal.onData((data) => {
+  ws.send(JSON.stringify({ type: 'input', data }));
+});
+
+// Browser --> Server: resize
+terminal.onResize(({ cols, rows }) => {
+  ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+});
+```
+
+### 2.3 WebSocket Handler (Server Side)
+
+```typescript
+import { WebSocketServer } from 'ws';
+import { IPty } from 'node-pty';
+
+wss.on('connection', (ws, req) => {
+  const terminalId = extractTerminalId(req.url); // e.g., /terminals/<id>
+  const pty = sessionManager.getPty(terminalId);
+
+  if (!pty) {
+    ws.close(4004, 'Terminal not found');
+    return;
+  }
+
+  // tmux --> Browser
+  pty.onData((data: string) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(data);
     }
+  });
+
+  // Browser --> tmux
+  ws.on('message', (msg: string) => {
+    const parsed = JSON.parse(msg);
+    if (parsed.type === 'input') {
+      pty.write(parsed.data);
+    } else if (parsed.type === 'resize') {
+      pty.resize(parsed.cols, parsed.rows);
+    }
+  });
+
+  ws.on('close', () => {
+    // Do NOT kill the tmux session — it continues running
+    // Just detach the PTY relay
+  });
+});
+```
+
+### 2.4 node-pty Attachment to tmux
+
+**CRITICAL**: We do NOT use `node-pty` to spawn claude directly. We use it to attach to an existing tmux session. The tmux session is created separately via `child_process.execSync`.
+
+```typescript
+import * as pty from 'node-pty';
+
+function attachToTmuxSession(sessionName: string, cols: number, rows: number): IPty {
+  const ptyProcess = pty.spawn('tmux', ['attach-session', '-t', sessionName], {
+    name: 'xterm-256color',
+    cols,
+    rows,
+    cwd: process.env.HOME,
+    env: {
+      ...process.env,
+      TERM: 'xterm-256color',
+      COLORTERM: 'truecolor',
+    },
+  });
+  return ptyProcess;
 }
 ```
 
-### 2.3 Starting a Process
+### 2.5 Terminal Resize Flow
 
-```swift
-terminalView.startProcess(
-    executable: "/bin/zsh",
-    args: ["-l", "-c", command],
-    environment: env,  // [String] of "KEY=VALUE" pairs
-    execName: nil
-)
+```
+Browser: xterm.js onResize({cols, rows})
+  --> WebSocket message: {type: "resize", cols, rows}
+    --> Server: pty.resize(cols, rows)
+      --> tmux receives SIGWINCH, adjusts pane size
 ```
 
-The `environment` parameter is an array of `"KEY=VALUE"` strings, NOT a dictionary.
-
-### 2.4 Font Configuration
-
-```swift
-terminalView.font = NSFont(name: "SF Mono", size: 13)
-    ?? NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-```
-
-### 2.5 Color Configuration
-
-**CRITICAL**: `installColors()` takes a `[Color]` array, not named foreground/background parameters.
-
-### 2.6 OSC 7 Working Directory
-
-`hostCurrentDirectoryUpdate` receives a `file://` URL string from OSC 7. You must extract the path:
-
-```swift
-func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
-    guard let dir = directory else { return }
-    let path: String
-    if dir.hasPrefix("file://") {
-        path = URL(string: dir)?.path ?? dir
-    } else {
-        path = dir
-    }
-    // Use path
-}
-```
+**CRITICAL**: Always send an initial resize after attaching to the tmux session. The tmux session may have been created with default dimensions that don't match the browser terminal.
 
 ---
 
-## 3. SPM Executable Considerations
+## 3. tmux Management
 
-**CRITICAL: These are the most common build failures. Get these wrong and the app will silently fail to launch or crash at startup.**
+### 3.1 tmux Session Naming
 
-### 3.1 Entry Point: Use Explicit main.swift
+All mymux-managed tmux sessions use the prefix `mymux-`:
+- Claude terminals: `mymux-<worktree-name>` (e.g., `mymux-auth-refactor`)
+- Shell terminals: `mymux-shell-<terminal-id>-<index>` (e.g., `mymux-shell-abc123-1`)
 
-Do NOT use `@main` on AppDelegate. The `@main` attribute does not reliably start `NSApplication` for SPM executable targets.
+### 3.2 Creating a tmux Session
 
-```swift
-// main.swift
-import AppKit
+```typescript
+import { execSync } from 'child_process';
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.setActivationPolicy(.regular)
-app.run()
-```
+function createTmuxSession(sessionName: string, command: string, env: Record<string, string>): void {
+  // Build env string for tmux
+  const envPrefix = Object.entries(env)
+    .map(([k, v]) => `${k}=${shellEscape(v)}`)
+    .join(' ');
 
-**CRITICAL**: `app.setActivationPolicy(.regular)` MUST be called before `app.run()`. Without it:
-- No Dock icon appears
-- Windows cannot receive focus
-- The app appears to run but is invisible
+  const fullCommand = `${envPrefix} ${command}`;
 
-### 3.2 Bundle Identifier Guard
-
-**CRITICAL**: `UNUserNotificationCenter.current()` CRASHES at runtime if there is no bundle identifier. SPM executables run via `swift run` do NOT have a bundle identifier.
-
-Guard ALL notification center access:
-
-```swift
-if Bundle.main.bundleIdentifier != nil {
-    let center = UNUserNotificationCenter.current()
-    center.delegate = self
-    center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
-        // ...
-    }
-} else {
-    print("No bundle identifier -- skipping UNUserNotificationCenter setup")
+  execSync(
+    `tmux new-session -d -s ${shellEscape(sessionName)} -x 120 -y 30 ${shellEscape(fullCommand)}`,
+    { stdio: 'ignore' }
+  );
 }
 ```
 
-This guard must appear on EVERY call to `UNUserNotificationCenter.current()`, not just initialization.
+**CRITICAL**: Use `-x` and `-y` flags to set initial tmux window size. Without them, tmux defaults to 80x24, which may not match the browser terminal and causes display issues until the first resize.
 
-### 3.3 Database Path
+### 3.3 Listing tmux Sessions
 
-Use `~/.mymux/` as the database directory:
-
-```swift
-let dbDir = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent(".mymux")
-try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
-let dbPath = dbDir.appendingPathComponent("mymux.db").path
+```typescript
+function listTmuxSessions(): string[] {
+  try {
+    const output = execSync('tmux list-sessions -F "#{session_name}"', {
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return output.trim().split('\n').filter(Boolean);
+  } catch {
+    // tmux returns error if no sessions exist
+    return [];
+  }
+}
 ```
 
-### 3.4 Build and Run
+### 3.4 Killing a tmux Session
 
-```bash
-cd Mymux && swift run
+```typescript
+function killTmuxSession(sessionName: string): void {
+  try {
+    execSync(`tmux kill-session -t ${shellEscape(sessionName)}`, { stdio: 'ignore' });
+  } catch {
+    // Session may already be dead
+  }
+}
 ```
 
-The Package.swift must use `.executableTarget` (not `.target`):
+### 3.5 Session Reconciliation on Startup
 
-```swift
-.executableTarget(
-    name: "Mymux",
-    dependencies: [
-        "SwiftTerm",
-        .product(name: "GRDB", package: "GRDB.swift"),
-    ],
-    path: "Sources"
-),
+On server start, reconcile database state with actual tmux sessions:
+
+```typescript
+function reconcileSessions(): void {
+  const liveTmuxSessions = new Set(listTmuxSessions());
+  const dbTerminals = sqliteStore.getAllLiveTerminals();
+
+  for (const terminal of dbTerminals) {
+    const tmuxName = `mymux-${terminal.worktreeName}`;
+    if (liveTmuxSessions.has(tmuxName)) {
+      // tmux session still alive — re-attach
+      const ptyInstance = attachToTmuxSession(tmuxName, 120, 30);
+      sessionManager.registerPty(terminal.id, ptyInstance);
+    } else {
+      // tmux session gone — mark as suspended
+      sqliteStore.updateTerminalStatus(terminal.id, 'suspended');
+    }
+  }
+}
 ```
 
 ---
@@ -254,7 +329,6 @@ CREATE TABLE work_tracks (
     name        TEXT NOT NULL,
     repoPath    TEXT NOT NULL,
     branch      TEXT NOT NULL,
-    linearTicketUrl TEXT,
     contextNotes TEXT DEFAULT '',
     status      TEXT NOT NULL DEFAULT 'active',
     createdAt   TEXT NOT NULL,
@@ -305,177 +379,150 @@ CREATE TABLE track_keywords (
 ALTER TABLE terminals ADD COLUMN worktreeName TEXT NOT NULL DEFAULT '';
 ```
 
-### 4.2 GRDB Configuration
+### 4.2 better-sqlite3 Configuration
 
-```swift
-let dbPool = try DatabasePool(path: dbPath)
+```typescript
+import Database from 'better-sqlite3';
+import path from 'path';
+import fs from 'fs';
+import os from 'os';
 
-var migrator = DatabaseMigrator()
+const dbDir = path.join(os.homedir(), '.mymux');
+fs.mkdirSync(dbDir, { recursive: true });
+const dbPath = path.join(dbDir, 'mymux.db');
 
-#if DEBUG
-migrator.eraseDatabaseOnSchemaChange = true  // Wipe DB on schema mismatch in debug
-#endif
-
-migrator.registerMigration("001_baseSchema") { db in /* ... */ }
-migrator.registerMigration("002_trackKeywords") { db in /* ... */ }
-migrator.registerMigration("003_worktreeName") { db in /* ... */ }
-
-try migrator.migrate(dbPool)
+const db = new Database(dbPath);
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
 ```
 
-### 4.3 Models (GRDB Records)
+**CRITICAL**: Enable `foreign_keys` pragma. SQLite has foreign keys disabled by default. Without this, CASCADE DELETE on tracks won't delete child terminals.
 
-All models conform to `Codable, FetchableRecord, PersistableRecord, Identifiable`.
+### 4.3 Migration Runner
 
-All IDs are `UUID().uuidString`.
+```typescript
+const MIGRATIONS: Array<{ id: string; sql: string }> = [
+  { id: '001_baseSchema', sql: `/* ... */` },
+  { id: '002_trackKeywords', sql: `/* ... */` },
+  { id: '003_worktreeName', sql: `/* ... */` },
+];
 
-All timestamps are ISO8601 strings: `ISO8601DateFormatter().string(from: Date())`.
+function runMigrations(db: Database.Database): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS migrations (
+    id TEXT PRIMARY KEY,
+    appliedAt TEXT NOT NULL
+  )`);
 
-#### WorkTrack
+  const applied = new Set(
+    db.prepare('SELECT id FROM migrations').all().map((r: any) => r.id)
+  );
 
-```swift
-struct WorkTrack: Codable, FetchableRecord, PersistableRecord, Identifiable {
-    var id: String
-    var name: String
-    var repoPath: String
-    var branch: String
-    var linearTicketUrl: String?
-    var contextNotes: String
-    var status: String              // "active" | "archived"
-    var createdAt: String
-    var updatedAt: String
-
-    static let databaseTableName = "work_tracks"
-    static let terminals = hasMany(Terminal.self, using: Terminal.trackForeignKey)
-    static let referenceFiles = hasMany(ReferenceFile.self)
-    static let trackKeywords = hasMany(TrackKeyword.self)
-}
-```
-
-#### Terminal
-
-```swift
-struct Terminal: Codable, FetchableRecord, PersistableRecord, Identifiable {
-    var id: String
-    var trackId: String
-    var name: String
-    var worktreeName: String        // Derived from name via toKebabCase()
-    var runtimeStatus: String       // "live" | "suspended" | "completed"
-    var createdAt: String
-    var lastAccessedAt: String?
-
-    static let databaseTableName = "terminals"
-    static let trackForeignKey = ForeignKey(["trackId"])
-    static let track = belongsTo(WorkTrack.self, using: trackForeignKey)
-
-    init(/* ... */) {
-        // ...
-        self.worktreeName = worktreeName ?? name.toKebabCase()
+  for (const migration of MIGRATIONS) {
+    if (!applied.has(migration.id)) {
+      db.transaction(() => {
+        db.exec(migration.sql);
+        db.prepare('INSERT INTO migrations (id, appliedAt) VALUES (?, ?)').run(
+          migration.id,
+          new Date().toISOString()
+        );
+      })();
     }
+  }
 }
 ```
 
-#### ActivityLogEntry
+### 4.4 Models (TypeScript Interfaces)
 
-```swift
-struct ActivityLogEntry: Codable, FetchableRecord, PersistableRecord, Identifiable {
-    var id: String
-    var terminalId: String
-    var message: String
-    var createdAt: String
+```typescript
+interface WorkTrack {
+  id: string;          // UUID
+  name: string;
+  repoPath: string;
+  branch: string;
+  contextNotes: string;
+  status: 'active' | 'archived';
+  createdAt: string;   // ISO 8601
+  updatedAt: string;
+}
 
-    static let databaseTableName = "activity_log"
+interface Terminal {
+  id: string;
+  trackId: string;
+  name: string;
+  worktreeName: string;        // Derived from name via toKebabCase()
+  runtimeStatus: 'live' | 'suspended' | 'completed';
+  createdAt: string;
+  lastAccessedAt: string | null;
+}
+
+interface ActivityLogEntry {
+  id: string;
+  terminalId: string;
+  message: string;
+  createdAt: string;
+}
+
+interface ReferenceFile {
+  id: string;
+  trackId: string;
+  filePath: string;
+  description: string;
+  sortOrder: number;
+}
+
+interface TrackKeyword {
+  id: string;
+  trackId: string;
+  keyword: string;
 }
 ```
 
-#### ReferenceFile
+### 4.5 Enums
 
-```swift
-struct ReferenceFile: Codable, FetchableRecord, PersistableRecord, Identifiable {
-    var id: String
-    var trackId: String
-    var filePath: String
-    var description: String
-    var sortOrder: Int
-
-    static let databaseTableName = "reference_files"
-}
+```typescript
+type DisplayStatus = 'active' | 'thinking' | 'waiting' | 'suspended' | 'completed';
+type RuntimeStatus = 'live' | 'suspended' | 'completed';
+type TrackStatus = 'active' | 'archived';
 ```
 
-#### TrackKeyword
+### 4.6 Reactive Updates via WebSocket
 
-```swift
-struct TrackKeyword: Codable, FetchableRecord, PersistableRecord, Identifiable {
-    var id: String
-    var trackId: String
-    var keyword: String
+The server pushes state changes to the browser via WebSocket (real-time reactivity):
 
-    static let databaseTableName = "track_keywords"
-}
-```
-
-### 4.4 Enums
-
-```swift
-enum DisplayStatus: String, Codable {
-    case active, thinking, waiting, suspended, completed
-}
-
-enum RuntimeStatus: String, Codable {
-    case live, suspended, completed
-}
-
-enum TrackStatus: String, Codable {
-    case active, archived
-}
-```
-
-### 4.5 Reactive Sidebar Updates
-
-Use GRDB `ValueObservation` for live sidebar data:
-
-```swift
-let observation = ValueObservation.tracking { db -> ([WorkTrack], [Terminal]) in
-    let tracks = try WorkTrack.order(Column("updatedAt").desc).fetchAll(db)
-    let terminals = try Terminal.order(Column("createdAt").asc).fetchAll(db)
-    return (tracks, terminals)
-}
-self.observation = observation.start(in: sqliteStore.dbPool, onError: { error in
-    print("Sidebar observation error: \(error)")
-}, onChange: { [weak self] (tracks, terminals) in
-    self?.tracks = tracks
-    self?.terminalsByTrack = Dictionary(grouping: terminals, by: \.trackId)
-    self?.outlineView.reloadData()
-    for track in tracks {
-        self?.outlineView.expandItem(track.id)
+```typescript
+// Server broadcasts state changes to all connected browser clients
+function broadcastStateChange(event: {
+  type: 'sidebar_update' | 'activity_update' | 'status_change' | 'git_status_update';
+  payload: any;
+}): void {
+  const message = JSON.stringify(event);
+  for (const client of browserClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(message);
     }
-})
-```
-
-Similarly for the Activity panel:
-
-```swift
-let observation = ValueObservation.tracking { db in
-    try ActivityLogEntry
-        .filter(Column("terminalId") == terminalId)
-        .order(Column("createdAt").asc)
-        .limit(100)
-        .fetchAll(db)
+  }
 }
 ```
 
-### 4.6 Startup Reconciliation
+The browser listens on a dedicated control WebSocket (`ws://host/control`) for state updates and re-renders the sidebar, activity panel, etc.
 
-On app launch, mark all previously-live terminals as suspended (processes cannot survive app restart):
+### 4.7 Startup Reconciliation
 
-```swift
-func markAllLiveTerminalsAsSuspended() throws {
-    try dbPool.write { db in
-        try db.execute(
-            sql: "UPDATE terminals SET runtimeStatus = ? WHERE runtimeStatus = ?",
-            arguments: [RuntimeStatus.suspended.rawValue, RuntimeStatus.live.rawValue]
-        )
+On app launch, mark all previously-live terminals as suspended (unless their tmux session is still running):
+
+```typescript
+function markOrphanedTerminalsAsSuspended(): void {
+  const liveSessions = new Set(listTmuxSessions());
+  const liveTerminals = db.prepare(
+    "SELECT id, worktreeName FROM terminals WHERE runtimeStatus = 'live'"
+  ).all() as Terminal[];
+
+  for (const terminal of liveTerminals) {
+    const tmuxName = `mymux-${terminal.worktreeName}`;
+    if (!liveSessions.has(tmuxName)) {
+      db.prepare("UPDATE terminals SET runtimeStatus = 'suspended' WHERE id = ?").run(terminal.id);
     }
+  }
 }
 ```
 
@@ -485,9 +532,7 @@ func markAllLiveTerminalsAsSuspended() throws {
 
 ### 5.1 Socket Implementation
 
-**CRITICAL**: Use POSIX sockets (`socket`/`bind`/`listen`/`accept`), NOT `Network.framework`'s `NWListener`. `NWListener` silently fails to create Unix domain socket files on macOS. This is a known issue. You will waste hours debugging a listener that appears to start but never receives connections.
-
-**CRITICAL**: Use `DispatchSource.makeReadSource` for both the server FD (to accept connections) and each client FD (to read data). Do NOT use busy-wait loops or `select()`/`poll()`.
+The IPC server uses Node.js `net.createServer` to listen on a Unix domain socket. This receives connections from the MCP server subprocesses running inside each Claude Code session.
 
 ### 5.2 Socket Path and Permissions
 
@@ -495,76 +540,106 @@ func markAllLiveTerminalsAsSuspended() throws {
 /tmp/mymux-ipc.sock
 ```
 
-Permissions: `chmod(socketPath, 0o600)` -- owner read/write only.
+Permissions: `fs.chmodSync(socketPath, 0o600)` -- owner read/write only.
 
-Always `unlink(socketPath)` before `bind()` to remove stale socket files from previous runs.
+Always `fs.unlinkSync(socketPath)` before `server.listen()` to remove stale socket files from previous runs (wrapped in try/catch).
 
 ### 5.3 Server Setup (Complete Code)
 
-```swift
-final class IPCListener {
-    private let socketPath = "/tmp/mymux-ipc.sock"
-    private let queue = DispatchQueue(label: "com.mymux.ipc")
-    private var serverFD: Int32 = -1
-    private var acceptSource: DispatchSourceRead?
-    private var clientSources: [Int32: DispatchSourceRead] = [:]
-    private var connections: [String: Int32] = [:]        // terminalId -> client fd
-    private var connectionBuffers: [Int32: String] = [:]  // per-client read buffer
+```typescript
+import net from 'net';
+import fs from 'fs';
 
-    var onMessage: ((String, [String: Any]) -> [String: Any]?)?
+class IPCServer {
+  private server: net.Server | null = null;
+  private socketPath = '/tmp/mymux-ipc.sock';
+  private connections = new Map<string, net.Socket>();  // terminalId -> socket
+  private buffers = new Map<net.Socket, string>();       // per-client read buffer
+  public onMessage: ((terminalId: string, msg: Record<string, any>) => Record<string, any> | null) | null = null;
 
-    func start() throws {
-        unlink(socketPath)
+  start(): void {
+    try { fs.unlinkSync(this.socketPath); } catch {}
 
-        serverFD = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard serverFD >= 0 else {
-            throw IPCError("Failed to create socket: \(String(cString: strerror(errno)))")
-        }
+    this.server = net.createServer((socket) => {
+      this.buffers.set(socket, '');
+      this.handleClient(socket);
+    });
 
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-            socketPath.withCString { cstr in
-                _ = strcpy(UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self), cstr)
-            }
-        }
+    this.server.listen(this.socketPath, () => {
+      fs.chmodSync(this.socketPath, 0o600);
+    });
+  }
 
-        let bindResult = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                bind(serverFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard bindResult == 0 else {
-            close(serverFD)
-            throw IPCError("Failed to bind: \(String(cString: strerror(errno)))")
-        }
-
-        chmod(socketPath, 0o600)
-
-        guard listen(serverFD, 10) == 0 else {
-            close(serverFD)
-            throw IPCError("Failed to listen: \(String(cString: strerror(errno)))")
-        }
-
-        let source = DispatchSource.makeReadSource(fileDescriptor: serverFD, queue: queue)
-        source.setEventHandler { [weak self] in self?.acceptClient() }
-        source.setCancelHandler { [weak self] in
-            if let fd = self?.serverFD, fd >= 0 { close(fd) }
-        }
-        source.resume()
-        acceptSource = source
+  stop(): void {
+    for (const socket of this.connections.values()) {
+      socket.destroy();
     }
+    this.connections.clear();
+    this.buffers.clear();
+    this.server?.close();
+    try { fs.unlinkSync(this.socketPath); } catch {}
+  }
 
-    func stop() {
-        acceptSource?.cancel()
-        for (_, source) in clientSources { source.cancel() }
-        clientSources.removeAll()
-        connections.removeAll()
-        connectionBuffers.removeAll()
-        serverFD = -1
-        unlink(socketPath)
+  private handleClient(socket: net.Socket): void {
+    let terminalId: string | null = null;
+
+    socket.on('data', (chunk) => {
+      let buffer = (this.buffers.get(socket) || '') + chunk.toString();
+
+      while (true) {
+        const newlineIndex = buffer.indexOf('\n');
+        if (newlineIndex === -1) break;
+
+        const line = buffer.substring(0, newlineIndex);
+        buffer = buffer.substring(newlineIndex + 1);
+
+        if (line.trim()) {
+          const msg = JSON.parse(line);
+
+          if (msg.type === 'hello') {
+            terminalId = msg.terminal_id;
+            // Only register if no existing MCP connection
+            if (!this.connections.has(terminalId)) {
+              this.connections.set(terminalId, socket);
+            }
+            this.writeJSON(socket, { type: 'hello_ack', status: 'ok' });
+          } else if (terminalId && this.onMessage) {
+            const response = this.onMessage(terminalId, msg);
+            if (response) {
+              this.writeJSON(socket, response);
+            }
+          }
+        }
+      }
+
+      this.buffers.set(socket, buffer);
+    });
+
+    socket.on('close', () => {
+      this.buffers.delete(socket);
+      if (terminalId) {
+        // Only remove if this is the registered socket
+        if (this.connections.get(terminalId) === socket) {
+          this.connections.delete(terminalId);
+        }
+      }
+    });
+
+    socket.on('error', () => {
+      socket.destroy();
+    });
+  }
+
+  sendResponse(terminalId: string, message: Record<string, any>): void {
+    const socket = this.connections.get(terminalId);
+    if (socket) {
+      this.writeJSON(socket, message);
     }
-    // ... (accept, read, write methods below)
+  }
+
+  private writeJSON(socket: net.Socket, obj: Record<string, any>): void {
+    socket.write(JSON.stringify(obj) + '\n');
+  }
 }
 ```
 
@@ -584,11 +659,11 @@ Server responds:
 {"type":"hello_ack","status":"ok"}
 ```
 
-**CRITICAL**: The `hello` message associates a client FD with a terminal ID. Do NOT overwrite an existing MCP server connection with a hook's ephemeral connection:
+**CRITICAL**: The `hello` message associates a client socket with a terminal ID. Do NOT overwrite an existing MCP server connection with a hook's ephemeral connection:
 
-```swift
-if connections[terminalId] == nil {
-    connections[terminalId] = fd
+```typescript
+if (!this.connections.has(terminalId)) {
+  this.connections.set(terminalId, socket);
 }
 ```
 
@@ -619,7 +694,7 @@ Server responds:
 
 #### Async Response for request_user_input
 
-The `request_user_input` handler does NOT return a synchronous response. Instead, it posts an `NSNotification` with name `"IPCResponse"` containing `["terminalId": String, "response": [String: Any]]`. The AppDelegate observes this notification and calls `ipcListener.sendResponse(terminalId:message:)`.
+The `request_user_input` handler does NOT return a synchronous response. Instead, it broadcasts a `user_input_request` event to the browser via WebSocket. When the user responds in the browser, the browser sends the answer back via WebSocket, and the server calls `ipcServer.sendResponse(terminalId, message)`.
 
 Response format:
 ```json
@@ -631,38 +706,32 @@ Or on timeout:
 {"type":"user_input_response","req_id":"r5","error":"timeout","message":"User did not respond within 5 minutes"}
 ```
 
-### 5.5 Client Read Buffering
+### 5.5 Timeout for request_user_input
 
-TCP/UDS reads may deliver partial lines. Buffer per-client and split on `\n`:
+```typescript
+const pendingInputRequests = new Map<string, NodeJS.Timeout>();
 
-```swift
-private func readFromClient(fd: Int32) {
-    var buf = [UInt8](repeating: 0, count: 4096)
-    let n = read(fd, &buf, buf.count)
-    if n <= 0 { clientSources[fd]?.cancel(); return }
+function handleUserInputRequest(terminalId: string, msg: any): void {
+  const reqId = msg.req_id;
 
-    let chunk = String(bytes: buf[0..<n], encoding: .utf8) ?? ""
-    var buffer = (connectionBuffers[fd] ?? "") + chunk
+  // Set 5-minute timeout
+  const timeout = setTimeout(() => {
+    pendingInputRequests.delete(reqId);
+    ipcServer.sendResponse(terminalId, {
+      type: 'user_input_response',
+      req_id: reqId,
+      error: 'timeout',
+      message: 'User did not respond within 5 minutes',
+    });
+  }, 5 * 60 * 1000);
 
-    while let newlineIndex = buffer.firstIndex(of: "\n") {
-        let line = String(buffer[buffer.startIndex..<newlineIndex])
-        buffer = String(buffer[buffer.index(after: newlineIndex)...])
-        if !line.isEmpty { processLine(line, fromFD: fd) }
-    }
-    connectionBuffers[fd] = buffer
-}
-```
+  pendingInputRequests.set(reqId, timeout);
 
-### 5.6 Writing JSON
-
-```swift
-private func writeJSON(_ obj: [String: Any], toFD fd: Int32) {
-    guard let data = try? JSONSerialization.data(withJSONObject: obj),
-          var str = String(data: data, encoding: .utf8) else { return }
-    str += "\n"
-    str.withCString { cstr in
-        _ = write(fd, cstr, strlen(cstr))
-    }
+  // Broadcast to browser
+  broadcastStateChange({
+    type: 'user_input_request',
+    payload: { terminalId, question: msg.question, options: msg.options, reqId },
+  });
 }
 ```
 
@@ -679,10 +748,10 @@ TypeScript, compiled with esbuild into a single `.mjs` file.
 ### 6.2 Build Command
 
 ```bash
-cd mcp-server && npx esbuild src/index.ts --bundle --platform=node --target=node20 --format=esm --outfile=../Resources/mymux-mcp-server.mjs
+cd mcp-server && npx esbuild src/index.ts --bundle --platform=node --target=node20 --format=esm --outfile=../resources/mymux-mcp-server.mjs
 ```
 
-Output file: `Resources/mymux-mcp-server.mjs`
+Output file: `resources/mymux-mcp-server.mjs`
 
 ### 6.3 package.json
 
@@ -692,7 +761,7 @@ Output file: `Resources/mymux-mcp-server.mjs`
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --platform=node --target=node20 --format=esm --outfile=../Resources/mymux-mcp-server.mjs"
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node20 --format=esm --outfile=../resources/mymux-mcp-server.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
@@ -714,19 +783,21 @@ The MCP server reads two env vars:
 ### 6.5 IPC Connection with Reconnection
 
 ```typescript
+import net from 'net';
+
 let reconnectAttempts = 0;
 
-function connectIPC() {
-  ipcSocket = net.createConnection(SOCKET_PATH!, () => {
+function connectIPC(): void {
+  const ipcSocket = net.createConnection(SOCKET_PATH!, () => {
     reconnectAttempts = 0;
-    sendIPC({ type: "hello", terminal_id: TERMINAL_ID, version: 1 });
+    sendIPC({ type: 'hello', terminal_id: TERMINAL_ID, version: 1 });
   });
 
   // NDJSON buffered read
-  let buffer = "";
-  ipcSocket.on("data", (data) => {
+  let buffer = '';
+  ipcSocket.on('data', (data) => {
     buffer += data.toString();
-    const lines = buffer.split("\n");
+    const lines = buffer.split('\n');
     buffer = lines.pop()!;
     for (const line of lines) {
       if (!line.trim()) continue;
@@ -740,11 +811,11 @@ function connectIPC() {
     }
   });
 
-  ipcSocket.on("error", () => scheduleReconnect());
-  ipcSocket.on("close", () => scheduleReconnect());
+  ipcSocket.on('error', () => scheduleReconnect());
+  ipcSocket.on('close', () => scheduleReconnect());
 }
 
-function scheduleReconnect() {
+function scheduleReconnect(): void {
   const delay = Math.min(1000 * Math.pow(2, reconnectAttempts++), 10000);
   setTimeout(connectIPC, delay);
 }
@@ -767,12 +838,12 @@ function scheduleReconnect() {
 
 #### `notify_user`
 - Parameters: `message` (string, required), `urgency` (enum: "low"|"normal"|"critical", optional, default "normal")
-- Purpose: Sends macOS notification
-- `low` = sidebar only (no OS notification), `normal` = OS notification, `critical` = OS notification + dock bounce
+- Purpose: Sends browser notification
+- `low` = sidebar only (no browser notification), `normal` = browser notification, `critical` = browser notification + audio alert
 
 #### `request_user_input`
 - Parameters: `question` (string, required), `options` (string array, optional)
-- Purpose: Shows native NSAlert, blocks up to 5 minutes for user response
+- Purpose: Shows modal dialog in browser, blocks up to 5 minutes for user response
 - If `options` provided: buttons for each option. If omitted: text input field.
 - 5-minute timeout returns error to Claude
 
@@ -786,7 +857,7 @@ function sendIPCAndWait(msg: Record<string, unknown>, timeoutMs = 30000): Promis
     msg.terminal_id = TERMINAL_ID;
     const timeout = setTimeout(() => {
       pendingRequests.delete(req_id);
-      reject(new Error("IPC timeout"));
+      reject(new Error('IPC timeout'));
     }, timeoutMs);
     pendingRequests.set(req_id, { resolve, reject, timeout });
     sendIPC(msg);
@@ -803,7 +874,7 @@ Per-terminal config files at `/tmp/mymux-mcp/mcp-{terminalId}.json`:
   "mcpServers": {
     "mymux": {
       "command": "node",
-      "args": ["/path/to/Resources/mymux-mcp-server.mjs"],
+      "args": ["/path/to/resources/mymux-mcp-server.mjs"],
       "env": {
         "MYMUX_TERMINAL_ID": "<terminal-uuid>",
         "MYMUX_SOCKET_PATH": "/tmp/mymux-ipc.sock"
@@ -816,10 +887,9 @@ Per-terminal config files at `/tmp/mymux-mcp/mcp-{terminalId}.json`:
 File permissions: `0o600`.
 
 The MCP server path is resolved by searching (in order):
-1. Bundle.main.resourcePath + "/mymux-mcp-server.mjs"
-2. Relative to executable: `../.build/ -> Resources/mymux-mcp-server.mjs`
-3. `cwd/Resources/mymux-mcp-server.mjs`
-4. `cwd/Mymux/Resources/mymux-mcp-server.mjs`
+1. `resources/mymux-mcp-server.mjs` relative to the server entry point
+2. `./resources/mymux-mcp-server.mjs` relative to cwd
+3. `../resources/mymux-mcp-server.mjs` relative to cwd
 
 ---
 
@@ -827,73 +897,75 @@ The MCP server path is resolved by searching (in order):
 
 ### 7.1 Command Construction
 
-```swift
-func buildCommand() -> String {
-    var parts = ["cd", shellEscape(track.repoPath), "&&", "claude"]
+```typescript
+function buildClaudeCommand(track: WorkTrack, terminal: Terminal, isRestart: boolean, mcpConfigPath: string): string {
+  let parts = [`cd ${shellEscape(track.repoPath)} && claude`];
 
-    if isRestart {
-        parts.append("--continue")
-    }
+  if (isRestart) {
+    parts.push('--continue');
+  }
 
-    // Named worktree for session resumption
-    if !terminal.worktreeName.isEmpty {
-        parts.append(contentsOf: ["--worktree", shellEscape(terminal.worktreeName)])
-    } else {
-        parts.append("--worktree")
-    }
+  if (terminal.worktreeName) {
+    parts.push(`--worktree ${shellEscape(terminal.worktreeName)}`);
+  }
 
-    if let configPath = mcpConfigPath {
-        parts.append(contentsOf: ["--mcp-config", shellEscape(configPath)])
-        parts.append(contentsOf: ["--allowedTools", "\"mcp__mymux__*\""])
-    }
+  parts.push(`--mcp-config ${shellEscape(mcpConfigPath)}`);
+  parts.push('--allowedTools "mcp__mymux__*"');
 
-    let systemPrompt = buildSystemPrompt()
-    if !systemPrompt.isEmpty {
-        parts.append(contentsOf: ["--system-prompt", shellEscape(systemPrompt)])
-    }
+  const systemPrompt = buildSystemPrompt(track, terminal);
+  if (systemPrompt) {
+    parts.push(`--system-prompt ${shellEscape(systemPrompt)}`);
+  }
 
-    return parts.joined(separator: " ")
+  return parts.join(' ');
 }
 ```
 
-### 7.2 New Session vs Restart
+### 7.2 tmux Session Creation for Claude
 
-- **New session**: `cd "<repo>" && claude --worktree "<kebab-name>" --mcp-config "<config-path>" --allowedTools "mcp__mymux__*" --system-prompt "<prompt>"`
-- **Restart**: `cd "<repo>" && claude --continue --worktree "<kebab-name>" --mcp-config "<config-path>" --allowedTools "mcp__mymux__*" --system-prompt "<prompt>"`
+```typescript
+function spawnClaudeSession(track: WorkTrack, terminal: Terminal, isRestart: boolean): void {
+  const mcpConfigPath = mcpConfigGenerator.generateConfig(terminal.id);
+  const command = buildClaudeCommand(track, terminal, isRestart, mcpConfigPath);
+  const sessionName = `mymux-${terminal.worktreeName}`;
 
-The only difference is `--continue` for restart.
+  // Build environment variables to pass through tmux
+  const env: Record<string, string> = {
+    MYMUX_TERMINAL_ID: terminal.id,
+    MYMUX_SOCKET_PATH: '/tmp/mymux-ipc.sock',
+    TERM: 'xterm-256color',
+    COLORTERM: 'truecolor',
+  };
 
-### 7.3 Environment Variables
+  // Inherit key env vars
+  for (const key of ['HOME', 'PATH', 'LANG', 'USER', 'SHELL']) {
+    if (process.env[key]) env[key] = process.env[key]!;
+  }
 
-```swift
-func buildEnvironment(terminalId: String, socketPath: String = "/tmp/mymux-ipc.sock") -> [String] {
-    var env: [String] = []
+  const envPrefix = Object.entries(env)
+    .map(([k, v]) => `export ${k}=${shellEscape(v)}`)
+    .join(' && ');
 
-    let inherited = ["HOME", "PATH", "LANG", "USER", "SHELL"]
-    for key in inherited {
-        if let value = ProcessInfo.processInfo.environment[key] {
-            env.append("\(key)=\(value)")
-        }
-    }
+  const fullCommand = `${envPrefix} && ${command}`;
 
-    env.append("TERM=xterm-256color")
-    env.append("COLORTERM=truecolor")
-    env.append("MYMUX_TERMINAL_ID=\(terminalId)")
-    env.append("MYMUX_SOCKET_PATH=\(socketPath)")
+  execSync(`tmux new-session -d -s ${shellEscape(sessionName)} -x 120 -y 30 ${shellEscape(fullCommand)}`, {
+    stdio: 'ignore',
+  });
 
-    return env
+  // Attach node-pty to the tmux session
+  const ptyInstance = attachToTmuxSession(sessionName, 120, 30);
+  sessionManager.registerPty(terminal.id, ptyInstance);
+  sessionManager.registerMonitor(terminal.id, new PTYOutputMonitor(ptyInstance));
 }
 ```
 
-**CRITICAL**: `MYMUX_TERMINAL_ID` and `MYMUX_SOCKET_PATH` are inherited by the Claude process, which means the MCP server subprocess AND the SessionStart hook both have access to them automatically.
+**CRITICAL**: `MYMUX_TERMINAL_ID` and `MYMUX_SOCKET_PATH` are exported in the tmux session's shell environment, which means the Claude process, the MCP server subprocess, AND the SessionStart hook all have access to them automatically.
 
-### 7.4 System Prompt Template
+### 7.3 System Prompt Template
 
 ```
 You are working on: <track.name>
 Terminal purpose: <terminal.name>
-
-Linear ticket: <track.linearTicketUrl>  (if present)
 
 Context:
 <track.contextNotes>  (if non-empty)
@@ -909,30 +981,24 @@ You have access to Mymux MCP tools. Use them proactively:
 Begin by calling set_working_directory with your current working directory, then start working on this task.
 ```
 
-### 7.5 Shell Escaping
+### 7.4 Shell Escaping
 
-```swift
-private func shellEscape(_ str: String) -> String {
-    "\"" + str.replacingOccurrences(of: "\\", with: "\\\\")
-        .replacingOccurrences(of: "\"", with: "\\\"")
-        .replacingOccurrences(of: "$", with: "\\$")
-        .replacingOccurrences(of: "`", with: "\\`") + "\""
+```typescript
+function shellEscape(str: string): string {
+  return "'" + str.replace(/'/g, "'\\''") + "'";
 }
 ```
 
-### 7.6 Worktree Name Derivation
+### 7.5 Worktree Name Derivation
 
-Terminal names are converted to kebab-case for `--worktree`:
+Terminal names are converted to kebab-case for `--worktree` and tmux session names:
 
-```swift
-extension String {
-    func toKebabCase() -> String {
-        let lowered = lowercased()
-        let pattern = try! NSRegularExpression(pattern: "[^a-z0-9]+")
-        let range = NSRange(lowered.startIndex..., in: lowered)
-        let replaced = pattern.stringByReplacingMatches(in: lowered, range: range, withTemplate: "-")
-        return replaced.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-    }
+```typescript
+function toKebabCase(str: string): string {
+  return str
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
 }
 ```
 
@@ -944,17 +1010,17 @@ Examples: "Auth Refactor" -> "auth-refactor", "Test Runner 2" -> "test-runner-2"
 
 ### 8.1 Architecture
 
-Each terminal has one `PTYOutputMonitor` instance that:
-1. Receives raw bytes from the PTY via the `WorkshopTerminalView.dataReceived(slice:)` override
+Each terminal has one `PTYOutputMonitor` instance on the server that:
+1. Receives raw data from the node-pty `onData` callback
 2. Writes bytes to a 4096-byte ring buffer
-3. Updates `lastOutputTimestamp` on every byte received
-4. Runs a timer (every 500ms) that evaluates state transitions
-5. Fires `onStatusChanged` callback on the main thread when state changes
+3. Updates `lastOutputTimestamp` on every data event
+4. Runs a setInterval timer (every 500ms) that evaluates state transitions
+5. Emits `onStatusChanged` callback when state changes
 
 ### 8.2 State Machine
 
 ```
-                  dataReceived
+                  data received
                       |
                       v
 ANY STATE --------> ACTIVE
@@ -973,11 +1039,11 @@ ANY STATE --------> ACTIVE
            v                     v
         WAITING              THINKING (stays)
 
-Process exited --> SUSPENDED
+tmux session ended --> SUSPENDED
 ```
 
 Transitions:
-- Any `dataReceived` call -> `.active`
+- Any `onData` event -> `.active`
 - 1-3 seconds of silence -> `.thinking`
 - >3 seconds silence + prompt pattern detected -> `.waiting`
 - >3 seconds silence + no prompt pattern -> `.thinking`
@@ -987,107 +1053,141 @@ Transitions:
 
 After 3+ seconds of silence, the monitor reads the last 512 bytes from the ring buffer, strips ANSI codes, and checks the last non-empty line against these patterns:
 
-```swift
-private static let promptPatterns: [NSRegularExpression] = [
-    try! NSRegularExpression(pattern: #"^>\s*$"#, options: .anchorsMatchLines),
-    try! NSRegularExpression(pattern: #"^❯\s*$"#, options: .anchorsMatchLines),
-    try! NSRegularExpression(pattern: #"^\$\s*$"#, options: .anchorsMatchLines),
-    try! NSRegularExpression(pattern: #"\(y/n\)"#),
-    try! NSRegularExpression(pattern: #"\[Y/n\]"#),
-    try! NSRegularExpression(pattern: #"Do you want to"#),
-    try! NSRegularExpression(pattern: #"Allow .+\?"#),
-    try! NSRegularExpression(pattern: #"Press Enter"#),
-]
+```typescript
+const PROMPT_PATTERNS: RegExp[] = [
+  /^>\s*$/m,                // Claude Code standard prompt
+  /^❯\s*$/m,               // Unicode prompt
+  /^\$\s*$/m,              // Shell prompt
+  /\(y\/n\)/,              // Confirmation dialog
+  /\[Y\/n\]/,              // Yes/no with default
+  /Do you want to/,        // Prose confirmation
+  /Allow .+\?/,            // Claude Code tool approval
+  /Press Enter/,           // Continue prompt
+];
 ```
 
 ### 8.4 ANSI Stripping
 
-Three regex patterns handle the major escape sequence types:
+```typescript
+const CSI_PATTERN = /\x1b\[[0-9;]*[a-zA-Z]/g;
+const OSC_BEL_PATTERN = /\x1b\][^\x07]*\x07/g;
+const OSC_ST_PATTERN = /\x1b\][^\x1b]*\x1b\\/g;
 
-```swift
-enum ANSIStripper {
-    private static let csiPattern = try! NSRegularExpression(pattern: #"\x1b\[[0-9;]*[a-zA-Z]"#)
-    private static let oscPattern = try! NSRegularExpression(pattern: #"\x1b\][^\x07]*\x07"#)
-    private static let oscStPattern = try! NSRegularExpression(pattern: #"\x1b\][^\x1b]*\x1b\\"#)
-
-    static func strip(_ input: String) -> String {
-        var result = input
-        // Apply each pattern sequentially (ranges change after each replacement)
-        result = csiPattern.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result), withTemplate: "")
-        result = oscPattern.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result), withTemplate: "")
-        result = oscStPattern.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result), withTemplate: "")
-        return result
-    }
-
-    static func strip(bytes: [UInt8]) -> String {
-        guard let str = String(bytes: bytes, encoding: .utf8) else {
-            return String(bytes: bytes, encoding: .ascii) ?? ""
-        }
-        return strip(str)
-    }
+function stripAnsi(input: string): string {
+  return input
+    .replace(CSI_PATTERN, '')
+    .replace(OSC_BEL_PATTERN, '')
+    .replace(OSC_ST_PATTERN, '');
 }
 ```
 
 ### 8.5 Ring Buffer
 
-```swift
-final class RingBuffer {
-    private var buffer: [UInt8]
-    private var writeIndex: Int = 0
-    private var count: Int = 0
-    let capacity: Int
+```typescript
+class RingBuffer {
+  private buffer: Buffer;
+  private writeIndex = 0;
+  private count = 0;
+  readonly capacity: number;
 
-    init(capacity: Int = 4096) {
-        self.capacity = capacity
-        self.buffer = [UInt8](repeating: 0, count: capacity)
-    }
+  constructor(capacity = 4096) {
+    this.capacity = capacity;
+    this.buffer = Buffer.alloc(capacity);
+  }
 
-    func write(_ data: ArraySlice<UInt8>) {
-        for byte in data {
-            buffer[writeIndex] = byte
-            writeIndex = (writeIndex + 1) % capacity
-            if count < capacity { count += 1 }
-        }
+  write(data: Buffer | string): void {
+    const buf = typeof data === 'string' ? Buffer.from(data) : data;
+    for (const byte of buf) {
+      this.buffer[this.writeIndex] = byte;
+      this.writeIndex = (this.writeIndex + 1) % this.capacity;
+      if (this.count < this.capacity) this.count++;
     }
+  }
 
-    func lastBytes(_ n: Int) -> [UInt8] {
-        let bytesToRead = min(n, count)
-        guard bytesToRead > 0 else { return [] }
-        var result = [UInt8](repeating: 0, count: bytesToRead)
-        let startIndex = (writeIndex - bytesToRead + capacity) % capacity
-        for i in 0..<bytesToRead {
-            result[i] = buffer[(startIndex + i) % capacity]
-        }
-        return result
+  lastBytes(n: number): Buffer {
+    const bytesToRead = Math.min(n, this.count);
+    if (bytesToRead === 0) return Buffer.alloc(0);
+    const result = Buffer.alloc(bytesToRead);
+    const startIndex = (this.writeIndex - bytesToRead + this.capacity) % this.capacity;
+    for (let i = 0; i < bytesToRead; i++) {
+      result[i] = this.buffer[(startIndex + i) % this.capacity];
     }
+    return result;
+  }
 }
 ```
 
-### 8.6 OSC Notification Parsing
+### 8.6 Complete PTYOutputMonitor
 
-The monitor also watches for inline OSC notification sequences in the raw output:
+```typescript
+class PTYOutputMonitor {
+  private ringBuffer = new RingBuffer(4096);
+  private lastOutputTimestamp = Date.now();
+  private currentStatus: DisplayStatus = 'active';
+  private timer: NodeJS.Timeout | null = null;
 
-- **OSC 9** (iTerm2): `ESC ] 9 ; message BEL`
-- **OSC 777** (rxvt): `ESC ] 777 ; notify ; title ; body BEL`
-- **OSC 99** (Kitty): `ESC ] 99 ; params ; message BEL`
+  onStatusChanged: ((status: DisplayStatus) => void) | null = null;
 
-These fire `onOSCNotification?(title, body)` immediately.
+  constructor(ptyInstance: IPty) {
+    ptyInstance.onData((data: string) => {
+      this.ringBuffer.write(data);
+      this.lastOutputTimestamp = Date.now();
+      if (this.currentStatus !== 'active') {
+        this.setStatus('active');
+      }
+    });
+
+    ptyInstance.onExit(() => {
+      this.setStatus('suspended');
+      this.stop();
+    });
+  }
+
+  start(): void {
+    this.timer = setInterval(() => this.evaluateState(), 500);
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private evaluateState(): void {
+    const silenceMs = Date.now() - this.lastOutputTimestamp;
+
+    if (silenceMs < 1000) {
+      // Recent output — active
+      return;
+    }
+
+    if (silenceMs < 3000) {
+      this.setStatus('thinking');
+      return;
+    }
+
+    // 3+ seconds of silence — check for prompt
+    const tail = this.ringBuffer.lastBytes(512).toString('utf8');
+    const stripped = stripAnsi(tail);
+    const lastLine = stripped.split('\n').filter(l => l.trim()).pop() || '';
+
+    const isPrompt = PROMPT_PATTERNS.some(pattern => pattern.test(lastLine));
+    this.setStatus(isPrompt ? 'waiting' : 'thinking');
+  }
+
+  private setStatus(status: DisplayStatus): void {
+    if (status !== this.currentStatus) {
+      this.currentStatus = status;
+      this.onStatusChanged?.(status);
+    }
+  }
+}
+```
 
 ### 8.7 Timer Configuration
 
-All monitoring runs on a dedicated `DispatchQueue`:
-
-```swift
-private let timerQueue = DispatchQueue(label: "com.mymux.ptymonitor")
-
-func start() {
-    let timer = DispatchSource.makeTimerSource(queue: timerQueue)
-    timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
-    timer.setEventHandler { [weak self] in self?.evaluateState() }
-    timer.resume()
-    self.timer = timer
-}
-```
+The monitoring timer runs via Node.js `setInterval` at 500ms intervals. This is simple and sufficient — Node.js's event loop handles the timer scheduling.
 
 ---
 
@@ -1097,7 +1197,7 @@ func start() {
 
 Detects Claude's working directory on startup/resume and reports it to the app via IPC. This is a backup mechanism -- the MCP `set_working_directory` tool is the primary path, but the hook fires earlier (before Claude processes the system prompt).
 
-### 9.2 Hook Script (Resources/hooks/session-start.sh)
+### 9.2 Hook Script (resources/hooks/session-start.sh)
 
 ```bash
 #!/bin/bash
@@ -1135,40 +1235,40 @@ exit 0
 
 **CRITICAL**: MERGE with existing hooks in `~/.claude/settings.json`. Do NOT overwrite the entire file.
 
-```swift
-private func installSessionStartHook() {
-    // 1. Find hook script path (search bundle, cwd, relative to executable)
-    // 2. Read existing ~/.claude/settings.json
-    var settings: [String: Any] = [:]
-    if let data = try? Data(contentsOf: settingsPath),
-       let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-        settings = existing
-    }
+```typescript
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
 
-    // 3. Build hook config
-    let hookEntry: [String: Any] = [
-        "type": "command",
-        "command": hookScriptPath,
-        "timeout": 10,
-    ]
-    let startupMatcher: [String: Any] = ["matcher": "startup", "hooks": [hookEntry]]
-    let resumeMatcher: [String: Any] = ["matcher": "resume", "hooks": [hookEntry]]
+function installSessionStartHook(hookScriptPath: string): void {
+  const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
 
-    // 4. Merge -- preserve other hook types
-    var hooks = settings["hooks"] as? [String: Any] ?? [:]
-    hooks["SessionStart"] = [startupMatcher, resumeMatcher]
-    settings["hooks"] = hooks
+  let settings: Record<string, any> = {};
+  try {
+    settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  } catch {}
 
-    // 5. Write back
-    if let data = try? JSONSerialization.data(withJSONObject: settings, options: .prettyPrinted) {
-        try? data.write(to: settingsPath)
-    }
+  const hookEntry = {
+    type: 'command',
+    command: hookScriptPath,
+    timeout: 10,
+  };
+
+  const startupMatcher = { matcher: 'startup', hooks: [hookEntry] };
+  const resumeMatcher = { matcher: 'resume', hooks: [hookEntry] };
+
+  // Merge — preserve other hook types
+  if (!settings.hooks) settings.hooks = {};
+  settings.hooks.SessionStart = [startupMatcher, resumeMatcher];
+
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
 }
 ```
 
 ### 9.4 How the Hook Gets Environment Variables
 
-The hook inherits `MYMUX_TERMINAL_ID` and `MYMUX_SOCKET_PATH` from the Claude process environment, which were set by `ClaudeCommandBuilder.buildEnvironment()`. Claude Code passes these through to hook subprocesses.
+The hook inherits `MYMUX_TERMINAL_ID` and `MYMUX_SOCKET_PATH` from the Claude process environment, which were exported in the tmux session's shell. Claude Code passes these through to hook subprocesses.
 
 ### 9.5 Matchers
 
@@ -1180,22 +1280,47 @@ Both `"startup"` and `"resume"` matchers are required. The hook must fire on ini
 
 ### 10.1 Architecture
 
-Runs on a `DispatchQueue` with `.utility` QoS priority. Polls every 10 seconds.
+Runs on a `setInterval` timer. Polls every 10 seconds.
 
-```swift
-final class GitStatusChecker {
-    private let queue = DispatchQueue(label: "com.mymux.gitstatus", qos: .utility)
-    private var timer: DispatchSourceTimer?
-    var terminals: [(id: String, repoPath: String)] = []
-    var onStatusesUpdated: (([String: GitStatus]) -> Void)?
+```typescript
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 
-    func start(interval: TimeInterval = 10) {
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: interval)
-        timer.setEventHandler { [weak self] in self?.checkAll() }
-        timer.resume()
-        self.timer = timer
+const execFileAsync = promisify(execFile);
+
+class GitStatusChecker {
+  private timer: NodeJS.Timeout | null = null;
+  private terminals: Array<{ id: string; repoPath: string }> = [];
+  onStatusesUpdated: ((statuses: Map<string, GitStatus>) => void) | null = null;
+
+  start(intervalMs = 10000): void {
+    this.timer = setInterval(() => this.checkAll(), intervalMs);
+    this.checkAll(); // Immediate first check
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
     }
+  }
+
+  updateTerminals(terminals: Array<{ id: string; repoPath: string }>): void {
+    this.terminals = terminals;
+  }
+
+  private async checkAll(): Promise<void> {
+    const statuses = new Map<string, GitStatus>();
+    for (const terminal of this.terminals) {
+      const status = await this.checkOne(terminal.repoPath);
+      statuses.set(terminal.id, status);
+    }
+    this.onStatusesUpdated?.(statuses);
+  }
+
+  private async checkOne(repoPath: string): Promise<GitStatus> {
+    // ... (see 10.3)
+  }
 }
 ```
 
@@ -1203,17 +1328,15 @@ final class GitStatusChecker {
 
 The checker only polls terminals that have a known worktree directory (set by the hook or MCP tool). Terminals without a known cwd are skipped.
 
-```swift
-private func updateGitCheckerTerminals() {
-    var terminals: [(id: String, repoPath: String)] = []
-    for track in allTracks {
-        for terminal in trackTerminals {
-            if let cwd = sessionManager.workingDirectories[terminal.id], !cwd.isEmpty {
-                terminals.append((id: terminal.id, repoPath: cwd))
-            }
-        }
+```typescript
+function updateGitCheckerTerminals(): void {
+  const terminals: Array<{ id: string; repoPath: string }> = [];
+  for (const [terminalId, cwd] of sessionManager.workingDirectories) {
+    if (cwd) {
+      terminals.push({ id: terminalId, repoPath: cwd });
     }
-    gitStatusChecker.terminals = terminals
+  }
+  gitStatusChecker.updateTerminals(terminals);
 }
 ```
 
@@ -1221,22 +1344,49 @@ private func updateGitCheckerTerminals() {
 
 For each terminal:
 
-1. **Is it a git repo?** `git rev-parse --git-dir`
-2. **Dirty working tree?** `git status --porcelain`
-3. **Lines changed vs HEAD?** `git diff --numstat HEAD`
-4. **Untracked file line counts**: `git ls-files --others --exclude-standard`, then read each file and count lines (counted as additions)
-5. **Commits ahead of remote**: `git rev-parse --abbrev-ref --symbolic-full-name @{u}` then `git rev-list --count @{u}..HEAD`
+```typescript
+private async checkOne(repoPath: string): Promise<GitStatus> {
+  try {
+    // 1. Is it a git repo?
+    await execFileAsync('git', ['rev-parse', '--git-dir'], { cwd: repoPath });
 
-### 10.4 GitStatus Model
+    // 2. Dirty working tree?
+    const { stdout: porcelain } = await execFileAsync('git', ['status', '--porcelain'], { cwd: repoPath });
+    const isDirty = porcelain.trim().length > 0;
 
-```swift
-struct GitStatus {
-    let isDirty: Bool
-    let linesAdded: Int
-    let linesRemoved: Int
-    let commitsAhead: Int
+    // 3. Lines changed vs HEAD
+    let linesAdded = 0, linesRemoved = 0;
+    try {
+      const { stdout: numstat } = await execFileAsync('git', ['diff', '--numstat', 'HEAD'], { cwd: repoPath });
+      for (const line of numstat.trim().split('\n').filter(Boolean)) {
+        const [added, removed] = line.split('\t');
+        linesAdded += parseInt(added) || 0;
+        linesRemoved += parseInt(removed) || 0;
+      }
+    } catch {}
 
-    static let clean = GitStatus(isDirty: false, linesAdded: 0, linesRemoved: 0, commitsAhead: 0)
+    // 4. Commits ahead of remote
+    let commitsAhead = 0;
+    try {
+      const { stdout: ahead } = await execFileAsync('git', ['rev-list', '--count', '@{u}..HEAD'], { cwd: repoPath });
+      commitsAhead = parseInt(ahead.trim()) || 0;
+    } catch {}
+
+    return { isDirty: isDirty || commitsAhead > 0, linesAdded, linesRemoved, commitsAhead };
+  } catch {
+    return { isDirty: false, linesAdded: 0, linesRemoved: 0, commitsAhead: 0 };
+  }
+}
+```
+
+### 10.4 GitStatus Interface
+
+```typescript
+interface GitStatus {
+  isDirty: boolean;
+  linesAdded: number;
+  linesRemoved: number;
+  commitsAhead: number;
 }
 ```
 
@@ -1246,7 +1396,7 @@ struct GitStatus {
 
 Dirty terminals show:
 - Terminal name in amber/orange color
-- Git info label: `+42 -7  2^` (lines added, lines removed, commits ahead)
+- Git info label: `+42 -7  2↑` (lines added, lines removed, commits ahead)
 
 ---
 
@@ -1258,221 +1408,275 @@ Provides plain shell terminals (not Claude sessions) at the bottom of the termin
 
 ### 11.2 Architecture
 
-`ShellTerminalPanelView` is an NSView containing:
+The shell panel is a section of the web UI containing:
 - A tab bar at top (28px height)
-- A content area below showing the active `LocalProcessTerminalView`
+- A content area below showing the active xterm.js instance
+
+Each shell tab corresponds to:
+- A tmux session on the server (named `mymux-shell-<terminalId>-<index>`)
+- A node-pty instance attached to that tmux session
+- A WebSocket connection relaying I/O to the browser
+- An xterm.js Terminal instance in the browser
 
 ### 11.3 Spawning Shell Terminals
 
-```swift
-let shellPath = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-var env: [String] = []
-let inherited = ["HOME", "PATH", "LANG", "USER", "SHELL", "TERM_PROGRAM", "COLORTERM", "EDITOR"]
-for key in inherited {
-    if let value = ProcessInfo.processInfo.environment[key] {
-        env.append("\(key)=\(value)")
-    }
-}
-env.append("TERM=xterm-256color")
-env.append("COLORTERM=truecolor")
+```typescript
+function spawnShellSession(terminalId: string, repoPath: string, index: number): string {
+  const shellPath = process.env.SHELL || '/bin/bash';
+  const sessionName = `mymux-shell-${terminalId}-${index}`;
 
-terminalView.startProcess(
-    executable: shellPath,
-    args: ["-l"],    // Login shell
-    environment: env,
-    execName: nil
-)
+  const command = repoPath
+    ? `cd ${shellEscape(repoPath)} && exec ${shellPath} -l`
+    : `exec ${shellPath} -l`;
 
-// cd to worktree directory and clear
-if !repoPath.isEmpty {
-    terminalView.send(txt: "cd \"\(repoPath)\" && clear\n")
+  execSync(`tmux new-session -d -s ${shellEscape(sessionName)} -x 120 -y 30 ${shellEscape(command)}`, {
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      TERM: 'xterm-256color',
+      COLORTERM: 'truecolor',
+    },
+  });
+
+  return sessionName;
 }
 ```
 
 ### 11.4 Tab Naming
 
-First tab: shell basename (e.g., "zsh")
-Subsequent tabs: "zsh (2)", "zsh (3)", etc.
+First tab: shell basename (e.g., "bash")
+Subsequent tabs: "bash (2)", "bash (3)", etc.
 
 ### 11.5 Tab Close Behavior
 
-When all tabs are closed, the `onAllTabsClosed` callback fires, causing the terminal area to collapse the shell panel.
+When all tabs are closed, the shell panel collapses. The browser sends a message to close the shell, and the server kills the corresponding tmux session.
 
 ### 11.6 Shell Panel Only Opens When Working Directory is Known
 
-The shell panel button does nothing (`guard !currentRepoPath.isEmpty else { return }`) until a terminal has reported its working directory.
+The shell panel button does nothing until a terminal has reported its working directory.
 
 ---
 
 ## 12. UI Layout
 
-### 12.1 Main Split: NSSplitViewController
+### 12.1 HTML Structure
 
-**CRITICAL**: Use `NSSplitViewItem(viewController:)`, NOT `NSSplitViewItem(sidebarWithViewController:)`. The sidebar variant creates a collapsible sidebar (with hide/show animation) instead of a standard resizable pane. This causes unexpected collapse behavior.
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <title>mymux</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/node_modules/xterm/css/xterm.css">
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar">
+      <div id="sidebar-header">
+        <button id="new-track-btn">+ New Track</button>
+      </div>
+      <div id="track-tree"></div>
+    </aside>
 
-```swift
-let sidebarItem = NSSplitViewItem(viewController: sidebarVC)
-sidebarItem.minimumThickness = 220
-sidebarItem.maximumThickness = 500
-sidebarItem.holdingPriority = .init(251)
+    <main id="terminal-area">
+      <div id="toolbar">
+        <button id="shell-toggle-btn">Shell</button>
+        <button id="activity-toggle-btn">Activity</button>
+      </div>
+      <div id="terminal-container"></div>
+      <div id="shell-panel" class="collapsed">
+        <div id="shell-tab-bar"></div>
+        <div id="shell-container"></div>
+      </div>
+    </main>
 
-let terminalItem = NSSplitViewItem(viewController: terminalAreaVC)
-terminalItem.minimumThickness = 400
+    <aside id="activity-panel" class="collapsed">
+      <div id="activity-header">Activity</div>
+      <div id="activity-log"></div>
+    </aside>
+  </div>
 
-splitView.dividerStyle = .thin
-splitView.setPosition(280, ofDividerAt: 0)
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
 ```
 
-### 12.2 Terminal Area: Constraint-Based Layout, NOT NSSplitView
+### 12.2 CSS Layout
 
-**CRITICAL**: The terminal area (right pane) uses manual constraint-based layout for its three sub-areas. Do NOT use NSSplitView or NSSplitViewController for the terminal area interior. Using NSSplitView inside an NSSplitViewController causes an Auto Layout constraint loop crash.
+```css
+#app {
+  display: flex;
+  height: 100vh;
+  overflow: hidden;
+}
 
-Layout structure:
-```
-+--toolbar buttons (top-right)--+
-|                               |
-| +--terminal container--+--activity panel--+
-| |                      |     (250px)      |
-| |  (fills remaining)   |                  |
-| |                      |                  |
-| +----------------------+                  |
-| +--shell panel---------+                  |
-| |     (250px height)   |                  |
-| +----------------------+------------------+
-```
+#sidebar {
+  width: 280px;
+  min-width: 220px;
+  max-width: 500px;
+  resize: horizontal;
+  overflow-y: auto;
+  border-right: 1px solid #333;
+  background: #1e1e1e;
+}
 
-The activity panel is controlled by a width constraint that animates between 250px and 0px:
+#terminal-area {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 400px;
+}
 
-```swift
-panelWidthConstraint = activityPanel.widthAnchor.constraint(equalToConstant: 250)
+#terminal-container {
+  flex: 1;
+  position: relative;
+}
 
-@objc private func toggleActivityPanel() {
-    activityPanelVisible.toggle()
-    NSAnimationContext.runAnimationGroup { ctx in
-        ctx.duration = 0.2
-        panelWidthConstraint.animator().constant = activityPanelVisible ? 250 : 0
-        activityPanel.animator().isHidden = !activityPanelVisible
-    }
+#shell-panel {
+  border-top: 1px solid #333;
+  height: 250px;
+  display: flex;
+  flex-direction: column;
+}
+
+#shell-panel.collapsed {
+  height: 0;
+  overflow: hidden;
+}
+
+#activity-panel {
+  width: 250px;
+  border-left: 1px solid #333;
+  overflow-y: auto;
+  background: #1e1e1e;
+  transition: width 0.2s ease;
+}
+
+#activity-panel.collapsed {
+  width: 0;
+  overflow: hidden;
 }
 ```
 
-The shell panel uses a height constraint and switches the terminal container's bottom anchor:
+### 12.3 Status Dot CSS
 
-```swift
-// Two mutually exclusive bottom constraints for terminal container:
-terminalBottomToRoot = terminalContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor)
-terminalBottomToShell = terminalContainer.bottomAnchor.constraint(equalTo: shellPlaceholder.topAnchor, constant: -1)
+```css
+.status-dot {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: middle;
+}
 
-// Show shell: switch constraints
-terminalBottomToRoot.isActive = false
-terminalBottomToShell.isActive = true
-shellPanelHeightConstraint.animator().constant = 250
+.status-dot.active { background-color: #4caf50; }
+.status-dot.thinking {
+  background-color: #2196f3;
+  animation: pulse 1s ease-in-out infinite;
+}
+.status-dot.waiting { background-color: #ff9800; }
+.status-dot.suspended {
+  background-color: transparent;
+  border: 2px solid #888;
+}
+.status-dot.completed {
+  /* Render as a checkmark instead */
+  background: none;
+  color: #888;
+  font-size: 12px;
+  line-height: 12px;
+}
+.status-dot.completed::after { content: '✓'; }
 
-// Hide shell: switch back
-terminalBottomToShell.isActive = false
-terminalBottomToRoot.isActive = true
-shellPanelHeightConstraint.animator().constant = 0
-```
-
-### 12.3 Window Configuration
-
-```swift
-let window = NSWindow(
-    contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
-    styleMask: [.titled, .closable, .miniaturizable, .resizable],
-    backing: .buffered,
-    defer: false
-)
-window.title = "mymux"
-window.contentViewController = splitVC
-window.center()
-window.makeKeyAndOrderFront(nil)
-```
-
-### 12.4 Sidebar: NSOutlineView
-
-- Style: `.sourceList`
-- No header view (`outlineView.headerView = nil`)
-- Data source uses String item IDs (track IDs at root level, terminal IDs as children)
-- `isItemExpandable` returns true for track IDs
-- Drag and drop between tracks: `registerForDraggedTypes([.string])`
-- Right-click context menu via `NSMenuDelegate`
-
-### 12.5 Status Dot Rendering
-
-```swift
-final class StatusDotView: NSView {
-    var status: DisplayStatus = .suspended { didSet { needsDisplay = true } }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let rect = bounds.insetBy(dx: 1, dy: 1)
-        switch status {
-        case .active:    NSColor.systemGreen.setFill(); NSBezierPath(ovalIn: rect).fill()
-        case .thinking:  NSColor.systemBlue.withAlphaComponent(pulseAlpha()).setFill(); NSBezierPath(ovalIn: rect).fill()
-        case .waiting:   /* amber filled + stroked ring */
-        case .suspended: /* gray stroked ring */
-        case .completed: /* gray checkmark */
-        }
-    }
-
-    // Pulse: sin wave at 3Hz, alpha range 0.4-1.0
-    private func pulseAlpha() -> CGFloat {
-        let t = Date().timeIntervalSinceReferenceDate
-        return 0.4 + 0.6 * CGFloat(sin(t * 3.0) * 0.5 + 0.5)
-    }
-
-    // Timer at 30fps for pulse animation
-    func startPulsingIfNeeded() {
-        guard pulseTimer == nil else { return }
-        pulseTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.status == .thinking else { return }
-            self.needsDisplay = true
-        }
-    }
+@keyframes pulse {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 1; }
 }
 ```
 
-Dimensions: 12x12 points. Inset by 1pt for drawing.
+### 12.4 Window / Page Configuration
+
+The web app is a single HTML page served by Express at the root URL (`/`). The server runs on a configurable port (default: 3000).
+
+```typescript
+const PORT = parseInt(process.env.MYMUX_PORT || '3000', 10);
+
+app.listen(PORT, () => {
+  console.log(`mymux running at http://localhost:${PORT}`);
+});
+```
 
 ---
 
 ## 13. Notification System
 
-### 13.1 Bundle Identifier Guard
+### 13.1 Browser Notifications
 
-**CRITICAL**: Guard ALL `UNUserNotificationCenter` access behind the bundle identifier check:
+The client requests notification permission on page load:
 
-```swift
-private var canSendNotifications: Bool {
-    Bundle.main.bundleIdentifier != nil
+```typescript
+if ('Notification' in window) {
+  Notification.requestPermission();
 }
 ```
 
-This affects:
-- `requestAuthorization` in AppDelegate
-- `terminalBecameWaiting` -- fire notification
-- `terminalStoppedWaiting` -- remove delivered notification
-- `sendCustomNotification` -- notify_user MCP tool
+### 13.2 Sending Notifications
 
-### 13.2 Dock Badge
-
-```swift
-private func updateDockBadge() {
-    DispatchQueue.main.async {
-        if self.waitingTerminals.isEmpty {
-            NSApp.dockTile.badgeLabel = nil
-        } else {
-            NSApp.dockTile.badgeLabel = String(self.waitingTerminals.count)
-        }
-    }
+```typescript
+function sendBrowserNotification(title: string, body: string, terminalId: string): void {
+  if (Notification.permission === 'granted') {
+    const notification = new Notification(title, { body, tag: `waiting-${terminalId}` });
+    notification.onclick = () => {
+      window.focus();
+      focusTerminal(terminalId);
+    };
+  }
 }
 ```
 
-### 13.3 Debounce
+### 13.3 Favicon Badge
+
+Update the favicon to show a count badge when terminals are waiting:
+
+```typescript
+function updateFaviconBadge(count: number): void {
+  const canvas = document.createElement('canvas');
+  canvas.width = 32;
+  canvas.height = 32;
+  const ctx = canvas.getContext('2d')!;
+
+  // Draw base icon
+  ctx.fillStyle = '#1e1e1e';
+  ctx.fillRect(0, 0, 32, 32);
+  ctx.fillStyle = '#4caf50';
+  ctx.font = 'bold 18px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('M', 16, 22);
+
+  if (count > 0) {
+    // Draw badge
+    ctx.fillStyle = '#ff9800';
+    ctx.beginPath();
+    ctx.arc(26, 8, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 10px sans-serif';
+    ctx.fillText(String(count), 26, 11);
+  }
+
+  const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]') || document.createElement('link');
+  link.rel = 'icon';
+  link.href = canvas.toDataURL();
+  document.head.appendChild(link);
+}
+```
+
+### 13.4 Debounce
 
 One notification per waiting cycle. Track with two sets:
-- `waitingTerminals: Set<String>` -- currently waiting terminal IDs
-- `notifiedTerminals: Set<String>` -- terminals that have already fired a notification this cycle
+- `waitingTerminals: Set<string>` -- currently waiting terminal IDs
+- `notifiedTerminals: Set<string>` -- terminals that have already fired a notification this cycle
 
 When a terminal becomes waiting:
 1. Insert into `waitingTerminals`
@@ -1481,92 +1685,86 @@ When a terminal becomes waiting:
 When a terminal stops waiting:
 1. Remove from both `waitingTerminals` and `notifiedTerminals`
 
-### 13.4 Notification Content
+### 13.5 Critical Urgency
 
-```swift
-let content = UNMutableNotificationContent()
-content.title = "mymux"
-content.body = "\(terminalName) is waiting for input"
-content.sound = .default
-content.userInfo = ["terminalId": terminalId]
+For `notify_user` with urgency "critical": play an audio alert:
 
-let request = UNNotificationRequest(
-    identifier: "waiting-\(terminalId)",
-    content: content,
-    trigger: UNTimeIntervalNotificationTrigger(timeInterval: 0.1, repeats: false)
-)
-```
-
-### 13.5 Notification Click Handling
-
-Clicking a notification focuses the terminal:
-
-```swift
-func userNotificationCenter(_ center: UNUserNotificationCenter,
-    didReceive response: UNNotificationResponse,
-    withCompletionHandler completionHandler: @escaping () -> Void) {
-    let userInfo = response.notification.request.content.userInfo
-    if let terminalId = userInfo["terminalId"] as? String {
-        windowManager.focusTerminal(id: terminalId)
-    }
-    completionHandler()
+```typescript
+function playAlertChime(): void {
+  const audio = new Audio('/alert.mp3');
+  audio.play().catch(() => {});
 }
-```
-
-### 13.6 Critical Urgency
-
-For `notify_user` with urgency "critical": request dock bounce:
-
-```swift
-NSApp.requestUserAttention(.criticalRequest)
 ```
 
 ---
 
-## 14. File Structure
+## 14. REST API
+
+### 14.1 Endpoints
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/tracks` | List all tracks with their terminals |
+| POST | `/api/tracks` | Create a new work track |
+| PUT | `/api/tracks/:id` | Update a work track |
+| DELETE | `/api/tracks/:id` | Delete a track and all its terminals |
+| POST | `/api/tracks/:trackId/terminals` | Create a new terminal in a track |
+| DELETE | `/api/terminals/:id` | Delete a terminal (kills tmux session) |
+| POST | `/api/terminals/:id/restart` | Restart a suspended terminal |
+| GET | `/api/terminals/:id/activity` | Get activity log for a terminal |
+| POST | `/api/user-input/:reqId` | Submit user input response |
+
+### 14.2 WebSocket Events (Server → Browser)
+
+| Event Type | Payload | Description |
+|------------|---------|-------------|
+| `sidebar_update` | `{ tracks, terminals }` | Full sidebar state refresh |
+| `status_change` | `{ terminalId, status }` | Terminal status changed |
+| `activity_update` | `{ terminalId, entry }` | New activity log entry |
+| `git_status_update` | `{ statuses }` | Git status for all terminals |
+| `user_input_request` | `{ terminalId, question, options, reqId }` | Claude is requesting user input |
+| `notification` | `{ terminalId, message, urgency }` | notify_user from Claude |
+
+---
+
+## 15. File Structure
 
 ```
-Mymux/
-  Package.swift
-  Sources/
-    main.swift
-    App/
-      AppDelegate.swift
-      WindowManager.swift
-    Views/
-      MainSplitViewController.swift       (contains TerminalAreaViewController)
-      SidebarViewController.swift
-      TerminalContainerView.swift          (contains MymuxTerminalView subclass)
-      ShellTerminalPanelView.swift
-      ActivityPanelView.swift
-      StatusDotView.swift
-      NewTrackSheet.swift
-    Services/
-      SessionManager.swift
-      SQLiteStore.swift
-      PTYOutputMonitor.swift
-      IPCListener.swift
-      IPCMessageHandler.swift
-      ClaudeCommandBuilder.swift
-      MCPConfigGenerator.swift
-      GitStatusChecker.swift
-      NotificationManager.swift
-    Models/
-      DisplayStatus.swift                  (DisplayStatus, RuntimeStatus, TrackStatus enums)
-      WorkTrack.swift
-      Terminal.swift
-      ActivityLogEntry.swift
-      ReferenceFile.swift
-      TrackKeyword.swift
-    Utilities/
-      RingBuffer.swift
-      ANSIStripper.swift
-      FuzzyMatcher.swift
-      StringExtensions.swift
-  Resources/
+mymux/
+  package.json
+  tsconfig.json
+  server/
+    index.ts                          # Entry point
+    http-routes.ts                    # REST API routes
+    websocket-handler.ts              # WebSocket connection handling
+    session-manager.ts                # tmux session + node-pty lifecycle
+    tmux-manager.ts                   # tmux CLI wrapper
+    sqlite-store.ts                   # Database operations
+    pty-output-monitor.ts             # Ring buffer, timer, state machine
+    ipc-server.ts                     # Unix domain socket server
+    ipc-message-handler.ts            # Routes IPC messages
+    claude-command-builder.ts         # Builds tmux + claude CLI commands
+    mcp-config-generator.ts           # Per-terminal MCP config JSON
+    git-status-checker.ts             # Polls git status
+    notification-broadcaster.ts       # Pushes events to browser via WebSocket
+    ring-buffer.ts                    # Fixed-capacity circular buffer
+    ansi-stripper.ts                  # ANSI escape sequence removal
+    string-utils.ts                   # toKebabCase(), shellEscape()
+    types.ts                          # TypeScript interfaces and types
+  client/
+    index.html                        # Main HTML page
+    styles.css                        # CSS layout and components
+    app.ts                            # Main client app
+    sidebar.ts                        # Sidebar tree view
+    terminal-area.ts                  # Terminal container, shell panel
+    status-dot.ts                     # Status indicator component
+    new-track-modal.ts                # New track creation form
+    user-input-modal.ts               # User input dialog
+  resources/
     hooks/
-      session-start.sh
-    mymux-mcp-server.mjs                   (built from mcp-server/)
+      session-start.sh                # SessionStart hook script
+    mymux-mcp-server.mjs              # Built MCP server (from mcp-server/)
+    alert.mp3                         # Audio alert for critical notifications
   mcp-server/
     package.json
     tsconfig.json
@@ -1574,36 +1772,62 @@ Mymux/
       index.ts
 ```
 
-### 14.1 Package.swift
+### 15.1 package.json
 
-```swift
-// swift-tools-version: 5.9
-
-import PackageDescription
-
-let package = Package(
-    name: "Mymux",
-    platforms: [
-        .macOS(.v14)
-    ],
-    dependencies: [
-        .package(url: "https://github.com/migueldeicaza/SwiftTerm", from: "1.11.0"),
-        .package(url: "https://github.com/groue/GRDB.swift", from: "7.0.0"),
-    ],
-    targets: [
-        .executableTarget(
-            name: "Mymux",
-            dependencies: [
-                "SwiftTerm",
-                .product(name: "GRDB", package: "GRDB.swift"),
-            ],
-            path: "Sources"
-        ),
-    ]
-)
+```json
+{
+  "name": "mymux",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "npm run build:server && npm run build:client && npm run build:mcp",
+    "build:server": "esbuild server/index.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist/server.mjs --external:better-sqlite3 --external:node-pty",
+    "build:client": "esbuild client/app.ts --bundle --format=esm --outfile=dist/public/app.js",
+    "build:mcp": "cd mcp-server && npm run build",
+    "start": "node dist/server.mjs",
+    "dev": "tsx server/index.ts"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.0.0",
+    "express": "^4.18.0",
+    "node-pty": "^1.0.0",
+    "ws": "^8.16.0",
+    "xterm": "^5.3.0",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-web-links": "^0.11.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.0",
+    "@types/express": "^4.17.0",
+    "@types/ws": "^8.5.0",
+    "esbuild": "^0.19.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  }
+}
 ```
 
-### 14.2 MCP Server tsconfig.json
+**CRITICAL**: `better-sqlite3` and `node-pty` must be marked as `--external` in the esbuild command because they contain native Node.js addons that cannot be bundled.
+
+### 15.2 tsconfig.json
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "node",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "outDir": "./dist",
+    "rootDir": "."
+  },
+  "include": ["server/**/*", "client/**/*"]
+}
+```
+
+### 15.3 MCP Server tsconfig.json
 
 ```json
 {
@@ -1622,69 +1846,78 @@ let package = Package(
 
 ---
 
-## 15. Security
+## 16. Security
 
-### 15.1 IPC Socket
+### 16.1 IPC Socket
 
 - Path: `/tmp/mymux-ipc.sock`
 - Permissions: `0o600` (owner read/write only)
-- `unlink()` before `bind()` to prevent binding to stale sockets
-- `unlink()` on shutdown in `applicationWillTerminate`
+- `unlink()` before `listen()` to prevent binding to stale sockets
+- `unlink()` on shutdown via process exit handler
 
-### 15.2 MCP Config Files
+### 16.2 MCP Config Files
 
 - Path: `/tmp/mymux-mcp/mcp-{terminalId}.json`
-- Created with `posixPermissions: 0o600`
-- Removed per-terminal on terminal delete: `MCPConfigGenerator.removeConfig(terminalId:)`
-- All removed on shutdown: `MCPConfigGenerator.removeAllConfigs()`
+- Created with `0o600` permissions (`fs.writeFileSync` + `fs.chmodSync`)
+- Removed per-terminal on terminal delete
+- All removed on shutdown
 
-### 15.3 Cleanup on Shutdown
+### 16.3 Cleanup on Shutdown
 
-```swift
-func applicationWillTerminate(_ notification: Notification) {
-    ipcListener?.stop()                    // Closes socket, unlinks file
-    MCPConfigGenerator.removeAllConfigs()  // Removes /tmp/mymux-mcp/ directory
-    NSApp.dockTile.badgeLabel = nil        // Clear dock badge
+```typescript
+function setupCleanupHandlers(): void {
+  const cleanup = () => {
+    ipcServer.stop();
+    mcpConfigGenerator.removeAllConfigs();
+    // Shell tmux sessions are killed; Claude tmux sessions are left running
+    sessionManager.killAllShellSessions();
+  };
+
+  process.on('SIGTERM', () => { cleanup(); process.exit(0); });
+  process.on('SIGINT', () => { cleanup(); process.exit(0); });
+  process.on('exit', cleanup);
 }
 ```
 
 ---
 
-## 16. Wiring Summary (AppDelegate)
+## 17. Wiring Summary (Server Entry Point)
 
-The AppDelegate is the central wiring point. Here is the complete initialization order:
+The server entry point (`server/index.ts`) is the central wiring point. Here is the complete initialization order:
 
-1. Initialize `SQLiteStore` (may fail -- show alert and terminate)
-2. Guard `UNUserNotificationCenter` behind bundle identifier check
-3. Call `markAllLiveTerminalsAsSuspended()` to reconcile state
-4. Create `IPCListener`
-5. Create `WindowManager` (which creates `SessionManager` internally)
-6. Create `IPCMessageHandler` with references to `sqliteStore` and `notificationManager`
-7. Wire `ipcListener.onMessage` to `ipcMessageHandler.handleMessage`
-8. Wire `ipcMessageHandler.onWorkingDirectorySet` to update `sessionManager.workingDirectories`
-9. Observe `NSNotification.Name("IPCResponse")` for async IPC responses
-10. Call `ipcListener.start()`
-11. Call `installSessionStartHook()`
-12. Call `windowManager.showMainWindow()`
+1. Initialize `SQLiteStore` (create database, run migrations)
+2. Run `markOrphanedTerminalsAsSuspended()` to reconcile state
+3. Run `reconcileSessions()` to re-attach to surviving tmux sessions
+4. Create `IPCServer`
+5. Create `SessionManager`
+6. Create `IPCMessageHandler` with references to `sqliteStore`, `notificationBroadcaster`
+7. Wire `ipcServer.onMessage` to `ipcMessageHandler.handleMessage`
+8. Create Express app, mount REST API routes
+9. Create HTTP server, attach WebSocket server
+10. Start `IPCServer`
+11. Start `GitStatusChecker`
+12. Call `installSessionStartHook()`
+13. Start HTTP server on configured port
+14. Setup cleanup handlers for graceful shutdown
 
 ---
 
-## 17. Naming Conventions
+## 18. Naming Conventions
 
 All references throughout the codebase use the "mymux" branding:
 
-| Old (Workshop) | New (mymux) |
-|----------------|-------------|
-| `Workshop.app` | `mymux.app` |
-| `WORKSHOP_TERMINAL_ID` | `MYMUX_TERMINAL_ID` |
-| `WORKSHOP_SOCKET_PATH` | `MYMUX_SOCKET_PATH` |
-| `/tmp/workshop-ipc.sock` | `/tmp/mymux-ipc.sock` |
-| `/tmp/workshop-mcp/` | `/tmp/mymux-mcp/` |
-| `~/.workshop-native/` | `~/.mymux/` |
-| `workshop.db` | `mymux.db` |
-| `workshop-mcp-server.mjs` | `mymux-mcp-server.mjs` |
-| `workshop-tools` (MCP server name) | `mymux-tools` |
-| `mcp__workshop__*` (allowedTools) | `mcp__mymux__*` |
-| `com.workshop.*` (dispatch labels) | `com.mymux.*` |
-| Window title "Workshop" | Window title "mymux" |
-| Notification title "Workshop" | Notification title "mymux" |
+| Item | Value |
+|------|-------|
+| npm package name | `mymux` |
+| `MYMUX_TERMINAL_ID` | env var for terminal UUID |
+| `MYMUX_SOCKET_PATH` | env var for IPC socket path |
+| `/tmp/mymux-ipc.sock` | IPC socket path |
+| `/tmp/mymux-mcp/` | MCP config directory |
+| `~/.mymux/` | Database directory |
+| `mymux.db` | Database filename |
+| `mymux-mcp-server.mjs` | MCP server bundle |
+| `mymux` (MCP server name in config) | MCP server identifier |
+| `mcp__mymux__*` (allowedTools) | MCP tool pattern |
+| `mymux-` (tmux session prefix) | tmux session naming |
+| Page title "mymux" | Browser tab title |
+| `MYMUX_PORT` | env var for server port |
